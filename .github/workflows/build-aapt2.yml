@@ -1,4 +1,4 @@
-# v3 - pins AOSP tag platform-tools-36.0.0 (37.0.0 is not tagged in AOSP). Build aapt2 with 16 KB page alignment.
+# v4 - per-repo fallback when an AOSP repo has no platform-tools tag. Build aapt2 with 16 KB page alignment.
 # Source: lzhiyong/android-sdk-tools (Apache-2.0). Run from the Actions tab: "Run workflow".
 # Output artifact "native_libs-16kb": native_libs/arm64-v8a/libaapt2.so and native_libs/x86_64/libaapt2.so
 name: Build aapt2 16KB
@@ -75,10 +75,66 @@ jobs:
 
       - name: Fetch AOSP sources
         run: |
-          set -euxo pipefail
+          set -uxo pipefail
           echo "AOSP tag: $AOSP_TAG"
-          git ls-remote --tags https://android.googlesource.com/platform/frameworks/base "refs/tags/platform-tools-*" | sed 's|.*refs/tags/||' | sort -V | tail -n 8 || true
-          python3 get_source.py --tags "$AOSP_TAG"
+          python3 get_source.py --tags "$AOSP_TAG" || echo "::warning::some repositories failed, trying fallback refs"
+          cat > "$RUNNER_TEMP/fallback.py" <<'PY'
+          import json, os, re, subprocess, sys
+
+          def sh(cmd):
+              return subprocess.run(cmd, shell=True, capture_output=True, text=True)
+
+          def find_repos(o, out):
+              if isinstance(o, dict):
+                  if "path" in o and "url" in o:
+                      out.append(o)
+                  for v in o.values():
+                      find_repos(v, out)
+              elif isinstance(o, list):
+                  for v in o:
+                      find_repos(v, out)
+
+          def vkey(t):
+              return [int(x) for x in re.findall(r"\d+", t)]
+
+          want = os.environ["AOSP_TAG"]
+          name = "repository.json" if os.path.exists("repository.json") else "repos.json"
+          repos = []
+          find_repos(json.load(open(name)), repos)
+          missing = [r for r in repos if not (os.path.isdir(r["path"]) and os.listdir(r["path"]))]
+          print("repos in %s: %d, missing: %d" % (name, len(repos), len(missing)))
+
+          for r in missing:
+              url, path = r["url"], r["path"]
+              out = sh("git ls-remote --tags --refs %s" % url).stdout
+              tags = [l.split("refs/tags/", 1)[1] for l in out.splitlines() if "refs/tags/" in l]
+              pt = sorted([t for t in tags if re.fullmatch(r"platform-tools-\d+\.\d+\.\d+", t)], key=vkey)
+              an = sorted([t for t in tags if re.fullmatch(r"android-\d+\.\d+\.\d+_r\d+", t)], key=vkey)
+              an16 = [t for t in an if t.startswith("android-16.")]
+              cands = []
+              if want in tags: cands.append(want)
+              if an16: cands.append(an16[-1])
+              if pt: cands.append(pt[-1])
+              if an: cands.append(an[-1])
+              cands.append(None)                      # last resort: default branch
+              done = False
+              for c in cands:
+                  cmd = "git clone -c advice.detachedHead=false --depth 1 %s%s %s" % (("--branch %s " % c) if c else "", url, path)
+                  print(">>", cmd)
+                  if sh(cmd).returncode == 0:
+                      print("OK   %-16s -> %s" % (path, c or "default branch"))
+                      done = True
+                      break
+                  sh("rm -rf %s" % path)
+              if not done:
+                  print("FAILED", path)
+                  sys.exit(1)
+          print("all repositories present")
+          PY
+          python3 "$RUNNER_TEMP/fallback.py" || exit 1
+          # run again: existing repositories are skipped, the patches get applied
+          python3 get_source.py --tags "$AOSP_TAG" || exit 1
+          ls src | head -60
 
       - name: Build host protoc
         run: |
