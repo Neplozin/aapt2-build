@@ -1,1 +1,182 @@
+# Build aapt2 with 16 KB page alignment (Google Play, API 35+ apps with native code). Fresh start.
+# Source: lzhiyong/android-sdk-tools (Apache-2.0). Run from the Actions tab: "Run workflow".
+# Output artifact "native_libs-16kb": native_libs/arm64-v8a/libaapt2.so and native_libs/x86_64/libaapt2.so
+name: Build aapt2 16KB
 
+on:
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: r29
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            abi: arm64-v8a
+          - arch: x86_64
+            abi: x86_64
+    env:
+      ARCH: ${{ matrix.arch }}
+      ABI: ${{ matrix.abi }}
+    steps:
+      - name: Download android-sdk-tools source
+        run: |
+          set -euxo pipefail
+          git --version
+          curl -fL --retry 3 -o sdk-tools.tar.gz https://github.com/lzhiyong/android-sdk-tools/archive/refs/heads/master.tar.gz
+          tar -xzf sdk-tools.tar.gz --strip-components=1
+          rm sdk-tools.tar.gz
+          git init -q
+          ls
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build bison flex patch
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Setup NDK
+        run: |
+          set -eux
+          if curl -fL --retry 3 -o "$RUNNER_TEMP/ndk.zip" "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"; then
+            unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+            echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
+          else
+            echo "::warning::NDK download failed, using the NDK that comes with the runner"
+            echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          fi
+
+      - name: Read tools version
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -nE 's/^[[:space:]]*#define[[:space:]]+PLATFORM_TOOLS_VERSION[[:space:]]+"([^"]+)".*/\1/p' patches/misc/platform_tools_version.h | head -n 1)
+          if [ -z "$VERSION" ]; then echo "::error::PLATFORM_TOOLS_VERSION not found"; exit 1; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "platform-tools version: $VERSION"
+
+      - name: Fetch AOSP sources
+        run: |
+          set -euxo pipefail
+          python3 get_source.py --tags "platform-tools-${{ steps.version.outputs.version }}"
+
+      - name: Build host protoc
+        run: |
+          set -euxo pipefail
+          python3 build.py --protoc-only --protoc-output host-tools/protoc
+
+      - name: Build aapt2 (16 KB page size)
+        run: |
+          set -uxo pipefail
+          echo "NDK: $ANDROID_NDK_HOME"
+          grep -rn "page-size" cmake CMakeLists.txt build.py || echo "(project does not set a page size itself)"
+          EXTRA="-DCMAKE_EXE_LINKER_FLAGS=-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+
+          find_bin() {
+            find build dist -type f -name aapt2 2>/dev/null | head -n 1
+          }
+
+          BIN=""
+          # attempt 1: only aapt2, with the 16 KB flag
+          python3 build.py --toolchain ndk --arch "$ARCH" --link static --protoc host-tools/protoc --target aapt2 --output-dir dist -- "$EXTRA"
+          BIN=$(find_bin)
+          # attempt 2: all targets, with the 16 KB flag
+          if [ -z "$BIN" ]; then
+            echo "::warning::attempt 1 gave no aapt2, building all targets"
+            python3 build.py --toolchain ndk --arch "$ARCH" --link static --protoc host-tools/protoc --output-dir dist -- "$EXTRA"
+            BIN=$(find_bin)
+          fi
+          # attempt 3: all targets, NDK defaults only
+          if [ -z "$BIN" ]; then
+            echo "::warning::attempt 2 gave no aapt2, building without the extra flag"
+            python3 build.py --toolchain ndk --arch "$ARCH" --link static --protoc host-tools/protoc --output-dir dist
+            BIN=$(find_bin)
+          fi
+          # last resort: the packaged zip
+          if [ -z "$BIN" ] && ls dist/*.zip >/dev/null 2>&1; then
+            mkdir -p unz && unzip -q -o dist/*.zip -d unz
+            BIN=$(find unz -type f -name aapt2 | head -n 1)
+          fi
+          if [ -z "$BIN" ]; then echo "::error::aapt2 was not built"; exit 1; fi
+
+          echo "found: $BIN"
+          mkdir -p "out/native_libs/$ABI"
+          cp "$BIN" "out/native_libs/$ABI/libaapt2.so"
+          file "out/native_libs/$ABI/libaapt2.so"
+
+      - name: Check 16 KB alignment
+        run: |
+          python3 - "out/native_libs/${{ matrix.abi }}/libaapt2.so" <<'PY'
+          import struct, sys
+          path = sys.argv[1]
+          d = open(path, "rb").read()
+          assert d[:4] == b"\x7fELF" and d[4] == 2, "not a 64-bit ELF"
+          e_phoff, = struct.unpack_from("<Q", d, 0x20)
+          e_phentsize, e_phnum = struct.unpack_from("<HH", d, 0x36)
+          bad = 0
+          for i in range(e_phnum):
+              o = e_phoff + i * e_phentsize
+              p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from("<IIQQQQQQ", d, o)
+              if p_type != 1:  # PT_LOAD
+                  continue
+              ok = p_align >= 0x4000 and (p_offset - p_vaddr) % 0x4000 == 0
+              print("LOAD offset=0x%x vaddr=0x%x align=0x%x %s" % (p_offset, p_vaddr, p_align, "ok" if ok else "NOT 16KB"))
+              bad += 0 if ok else 1
+          if bad:
+              print("::error::%d LOAD segment(s) are not 16 KB aligned" % bad)
+              sys.exit(1)
+          print("All LOAD segments are 16 KB aligned.")
+          PY
+
+      - name: Smoke test (x86_64 only)
+        if: matrix.arch == 'x86_64'
+        run: |
+          chmod +x out/native_libs/x86_64/libaapt2.so
+          out/native_libs/x86_64/libaapt2.so version
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.abi }}
+          path: out/native_libs/${{ matrix.abi }}/libaapt2.so
+          if-no-files-found: error
+
+  bundle:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: tmp
+      - name: Arrange as native_libs/<abi>/libaapt2.so
+        run: |
+          for d in tmp/part-*; do
+            abi="${d#tmp/part-}"
+            mkdir -p "native_libs/$abi"
+            cp "$d/libaapt2.so" "native_libs/$abi/libaapt2.so"
+          done
+          find native_libs -type f -exec ls -l {} \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native_libs-16kb
+          path: native_libs
+          if-no-files-found: error
