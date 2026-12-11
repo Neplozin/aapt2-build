@@ -1,4 +1,4 @@
-# Build aapt2 with 16 KB page alignment (Google Play, API 35+ apps with native code). Fresh start.
+# v3 - pins AOSP tag platform-tools-36.0.0 (37.0.0 is not tagged in AOSP). Build aapt2 with 16 KB page alignment.
 # Source: lzhiyong/android-sdk-tools (Apache-2.0). Run from the Actions tab: "Run workflow".
 # Output artifact "native_libs-16kb": native_libs/arm64-v8a/libaapt2.so and native_libs/x86_64/libaapt2.so
 name: Build aapt2 16KB
@@ -8,6 +8,8 @@ on:
 
 env:
   NDK_VERSION: r29
+  SDK_TOOLS_TAG: '36.0.0'
+  AOSP_TAG: platform-tools-36.0.0
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
 jobs:
@@ -30,10 +32,17 @@ jobs:
         run: |
           set -euxo pipefail
           git --version
-          curl -fL --retry 3 -o sdk-tools.tar.gz https://github.com/lzhiyong/android-sdk-tools/archive/refs/heads/master.tar.gz
+          BASE=https://github.com/lzhiyong/android-sdk-tools/archive/refs
+          if curl -fL --retry 3 -o sdk-tools.tar.gz "$BASE/tags/${SDK_TOOLS_TAG}.tar.gz"; then
+            echo "using android-sdk-tools tag ${SDK_TOOLS_TAG}"
+          else
+            echo "::warning::tag ${SDK_TOOLS_TAG} not found, using master"
+            curl -fL --retry 3 -o sdk-tools.tar.gz "$BASE/heads/master.tar.gz"
+          fi
           tar -xzf sdk-tools.tar.gz --strip-components=1
           rm sdk-tools.tar.gz
           git init -q
+          grep -rn "PLATFORM_TOOLS_VERSION" patches/misc/platform_tools_version.h || true
           ls
 
       - name: Free disk space
@@ -64,19 +73,12 @@ jobs:
             echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
           fi
 
-      - name: Read tools version
-        id: version
-        run: |
-          set -euo pipefail
-          VERSION=$(sed -nE 's/^[[:space:]]*#define[[:space:]]+PLATFORM_TOOLS_VERSION[[:space:]]+"([^"]+)".*/\1/p' patches/misc/platform_tools_version.h | head -n 1)
-          if [ -z "$VERSION" ]; then echo "::error::PLATFORM_TOOLS_VERSION not found"; exit 1; fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "platform-tools version: $VERSION"
-
       - name: Fetch AOSP sources
         run: |
           set -euxo pipefail
-          python3 get_source.py --tags "platform-tools-${{ steps.version.outputs.version }}"
+          echo "AOSP tag: $AOSP_TAG"
+          git ls-remote --tags https://android.googlesource.com/platform/frameworks/base "refs/tags/platform-tools-*" | sed 's|.*refs/tags/||' | sort -V | tail -n 8 || true
+          python3 get_source.py --tags "$AOSP_TAG"
 
       - name: Build host protoc
         run: |
