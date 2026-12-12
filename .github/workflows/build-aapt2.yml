@@ -1,4 +1,4 @@
-# v6 - AOSP tag always matches the android-sdk-tools version. Build aapt2 with 16 KB page alignment.
+# v7 - the Termux patch script may fail without stopping the build (its output is logged). Build aapt2 with 16 KB page alignment.
 # Source: lzhiyong/android-sdk-tools (Apache-2.0). Run from the Actions tab: "Run workflow".
 # Output artifact "native_libs-16kb": native_libs/arm64-v8a/libaapt2.so and native_libs/x86_64/libaapt2.so
 name: Build aapt2 16KB
@@ -72,6 +72,17 @@ jobs:
         run: |
           set -uxo pipefail
           echo "AOSP tag: $AOSP_TAG"
+          # get_source.py runs a Termux-only patch script at the end; log its result but do not let it stop the build
+          if [ -f patches/termux/apply_termux.py ]; then
+            mv patches/termux/apply_termux.py patches/termux/apply_termux_orig.py
+            cat > patches/termux/apply_termux.py <<'PYW'
+          import os, subprocess, sys
+          here = os.path.dirname(os.path.abspath(__file__))
+          r = subprocess.run([sys.executable, os.path.join(here, "apply_termux_orig.py")])
+          print("apply_termux_orig.py exit code:", r.returncode, flush=True)
+          sys.exit(0)
+          PYW
+          fi
           python3 get_source.py --tags "$AOSP_TAG" || echo "::warning::some repositories failed, trying fallback refs"
           cat > "$RUNNER_TEMP/fallback.py" <<'PY'
           import json, os, re, subprocess, sys
