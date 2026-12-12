@@ -1,4 +1,4 @@
-# v4 - per-repo fallback when an AOSP repo has no platform-tools tag. Build aapt2 with 16 KB page alignment.
+# v5 - links abseil into protobuf before building host protoc. Build aapt2 with 16 KB page alignment.
 # Source: lzhiyong/android-sdk-tools (Apache-2.0). Run from the Actions tab: "Run workflow".
 # Output artifact "native_libs-16kb": native_libs/arm64-v8a/libaapt2.so and native_libs/x86_64/libaapt2.so
 name: Build aapt2 16KB
@@ -138,8 +138,24 @@ jobs:
 
       - name: Build host protoc
         run: |
-          set -euxo pipefail
-          python3 build.py --protoc-only --protoc-output host-tools/protoc
+          set -uxo pipefail
+          ls src | head -80
+          mkdir -p src/protobuf/third_party
+          ls -la src/protobuf/third_party || true
+          # protobuf wants abseil at third_party/abseil-cpp; use the abseil-cpp repo we already fetched
+          if [ ! -e src/protobuf/third_party/abseil-cpp ] || [ -z "$(ls -A src/protobuf/third_party/abseil-cpp 2>/dev/null)" ]; then
+            if [ -d src/abseil-cpp ]; then
+              rm -rf src/protobuf/third_party/abseil-cpp
+              ln -s "$PWD/src/abseil-cpp" src/protobuf/third_party/abseil-cpp
+              echo "linked src/abseil-cpp into protobuf"
+            else
+              echo "::error::src/abseil-cpp is missing too"
+              exit 1
+            fi
+          fi
+          ls -la src/protobuf/third_party | head -30
+          python3 build.py --protoc-only --protoc-output host-tools/protoc || exit 1
+          ls -l host-tools/protoc
 
       - name: Build aapt2 (16 KB page size)
         run: |
