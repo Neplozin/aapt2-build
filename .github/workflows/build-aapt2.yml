@@ -1,4 +1,4 @@
-# v9 - adds a Diagnose step that runs only when the build fails. Build aapt2 with 16 KB page alignment.
+# v10 - sources use Android 17 refs (platform-tools-37.0.0 has no tag in AOSP). Build aapt2 with 16 KB page alignment.
 # Source: lzhiyong/android-sdk-tools (Apache-2.0). Run from the Actions tab: "Run workflow".
 # Output artifact "native_libs-16kb": native_libs/arm64-v8a/libaapt2.so and native_libs/x86_64/libaapt2.so
 name: Build aapt2 16KB
@@ -125,17 +125,29 @@ jobs:
           missing = [r for r in repos if not (os.path.isdir(r["path"]) and os.listdir(r["path"]))]
           print("repos in %s: %d, missing: %d" % (name, len(repos), len(missing)))
 
+          # platform-tools 37.x is built from Android 17 sources (36 -> 16, 35 -> 15 ...)
+          try:
+              android = int(want.rsplit("-", 1)[1].split(".")[0]) - 20
+          except Exception:
+              android = 17
+          print("looking for Android %d refs when the platform-tools tag is missing" % android)
+
           for r in missing:
               url, path = r["url"], r["path"]
-              out = sh("git ls-remote --tags --refs %s" % url).stdout
-              tags = [l.split("refs/tags/", 1)[1] for l in out.splitlines() if "refs/tags/" in l]
+              tags_out = sh("git ls-remote --tags --refs %s" % url).stdout
+              heads_out = sh("git ls-remote --heads %s" % url).stdout
+              tags = [l.split("refs/tags/", 1)[1] for l in tags_out.splitlines() if "refs/tags/" in l]
+              heads = [l.split("refs/heads/", 1)[1] for l in heads_out.splitlines() if "refs/heads/" in l]
               pt = sorted([t for t in tags if re.fullmatch(r"platform-tools-\d+\.\d+\.\d+", t)], key=vkey)
               an = sorted([t for t in tags if re.fullmatch(r"android-\d+\.\d+\.\d+_r\d+", t)], key=vkey)
-              an16 = [t for t in an if t.startswith("android-16.")]
+              an_now = [t for t in an if t.startswith("android-%d." % android)]
+              an_prev = [t for t in an if t.startswith("android-%d." % (android - 1))]
               cands = []
               if want in tags: cands.append(want)
-              if an16: cands.append(an16[-1])
+              if an_now: cands.append(an_now[-1])
+              if ("android%d-release" % android) in heads: cands.append("android%d-release" % android)
               if pt: cands.append(pt[-1])
+              if an_prev: cands.append(an_prev[-1])
               if an: cands.append(an[-1])
               cands.append(None)                      # last resort: default branch
               done = False
