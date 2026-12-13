@@ -1,4 +1,4 @@
-# v10 - sources use Android 17 refs (platform-tools-37.0.0 has no tag in AOSP). Build aapt2 with 16 KB page alignment.
+# v11 - uses lzhiyong's last commit for tools 36.x so CMake, patches and AOSP sources match. Build aapt2 with 16 KB page alignment.
 # Source: lzhiyong/android-sdk-tools (Apache-2.0). Run from the Actions tab: "Run workflow".
 # Output artifact "native_libs-16kb": native_libs/arm64-v8a/libaapt2.so and native_libs/x86_64/libaapt2.so
 name: Build aapt2 16KB
@@ -8,6 +8,7 @@ on:
 
 env:
   NDK_VERSION: r29
+  SDK_TOOLS_MAJOR: '36'
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
 jobs:
@@ -30,11 +31,25 @@ jobs:
         run: |
           set -euxo pipefail
           git --version
-          curl -fL --retry 3 -o sdk-tools.tar.gz https://github.com/lzhiyong/android-sdk-tools/archive/refs/heads/master.tar.gz
-          tar -xzf sdk-tools.tar.gz --strip-components=1
-          rm sdk-tools.tar.gz
-          git init -q
-          VERSION=$(sed -nE 's/^[[:space:]]*#define[[:space:]]+PLATFORM_TOOLS_VERSION[[:space:]]+"([^"]+)".*/\1/p' patches/misc/platform_tools_version.h | head -n 1)
+          git clone --filter=blob:none --no-checkout https://github.com/lzhiyong/android-sdk-tools.git .
+          H=patches/misc/platform_tools_version.h
+          PREV=""
+          TARGET=""
+          for c in $(git log --format=%H -- "$H"); do
+            CONTENT=$(git show "$c:$H" 2>/dev/null || true)
+            if grep -Eq "PLATFORM_TOOLS_VERSION[[:space:]]+\"${SDK_TOOLS_MAJOR}\." <<< "$CONTENT"; then
+              if [ -n "$PREV" ]; then TARGET="${PREV}^"; else TARGET="HEAD"; fi
+              break
+            fi
+            PREV=$c
+          done
+          if [ -z "$TARGET" ]; then
+            echo "::warning::no commit with tools version ${SDK_TOOLS_MAJOR}.x found, using the newest"
+            TARGET=HEAD
+          fi
+          git checkout -q "$TARGET"
+          git log -1 --format='using commit %H (%cd)'
+          VERSION=$(sed -nE 's/^[[:space:]]*#define[[:space:]]+PLATFORM_TOOLS_VERSION[[:space:]]+"([^"]+)".*/\1/p' "$H" | head -n 1)
           if [ -z "$VERSION" ]; then echo "::error::PLATFORM_TOOLS_VERSION not found"; exit 1; fi
           echo "android-sdk-tools version: $VERSION"
           echo "AOSP_TAG=platform-tools-$VERSION" >> "$GITHUB_ENV"
@@ -144,10 +159,10 @@ jobs:
               an_prev = [t for t in an if t.startswith("android-%d." % (android - 1))]
               cands = []
               if want in tags: cands.append(want)
-              if an_now: cands.append(an_now[-1])
+              if an_now: cands.append(an_now[0])
               if ("android%d-release" % android) in heads: cands.append("android%d-release" % android)
               if pt: cands.append(pt[-1])
-              if an_prev: cands.append(an_prev[-1])
+              if an_prev: cands.append(an_prev[0])
               if an: cands.append(an[-1])
               cands.append(None)                      # last resort: default branch
               done = False
@@ -198,29 +213,79 @@ jobs:
           set -uxo pipefail
           echo "NDK: $ANDROID_NDK_HOME"
           grep -rn "page-size" cmake CMakeLists.txt build.py || echo "(project does not set a page size itself)"
+          cat > "$RUNNER_TEMP/prune.py" <<'PYP'
+          import re, sys
+
+          # Comment out the include() lines that make CMake configure fail with
+          # "No SOURCES given" or "Cannot find source file", unless they belong to what aapt2 needs.
+          KEEP = re.compile(r"aapt2|androidfw|libutils|liblog|libbase|ziparchive|libcutils|libpng|expat|libz\b|zlib|protobuf|incfs_support|buildversion", re.I)
+
+          log = open(sys.argv[1], errors="replace").read().splitlines()
+          pruned = 0
+          seen = set()
+          i = 0
+          while i < len(log):
+              if log[i].startswith("CMake Error at"):
+                  j = i + 1
+                  block = []
+                  while j < len(log) and (log[j].strip() != "" or (j + 1 < len(log) and log[j + 1].startswith(("Call Stack", "  ")))):
+                      block.append(log[j])
+                      j += 1
+                      if len(block) > 60:
+                          break
+                  text = "\n".join(block)
+                  if "No SOURCES given" in text or "Cannot find source file" in text:
+                      m = re.search(r"Call Stack \(most recent call first\):\s*\n\s+(\S+):(\d+) \(include\)", text)
+                      if m:
+                          path, line = m.group(1), int(m.group(2))
+                          if (path, line) not in seen:
+                              seen.add((path, line))
+                              try:
+                                  src = open(path).read().split("\n")
+                                  orig = src[line - 1]
+                                  if orig.lstrip().startswith("#"):
+                                      pass
+                                  elif KEEP.search(orig):
+                                      print("keep (needed by aapt2): %s:%d %s" % (path, line, orig.strip()), file=sys.stderr)
+                                  else:
+                                      src[line - 1] = "# pruned by workflow: " + orig
+                                      open(path, "w").write("\n".join(src))
+                                      print("pruned %s:%d %s" % (path, line, orig.strip()), file=sys.stderr)
+                                      pruned += 1
+                              except Exception as e:
+                                  print("cannot prune %s:%d (%s)" % (path, line, e), file=sys.stderr)
+                  i = j
+              else:
+                  i += 1
+          print(pruned)
+          PYP
           EXTRA="-DCMAKE_EXE_LINKER_FLAGS=-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+          LOG="$RUNNER_TEMP/build.log"
+          : > "$RUNNER_TEMP/pruned.txt"
 
           find_bin() {
             find build dist -type f -name aapt2 2>/dev/null | head -n 1
           }
 
           BIN=""
-          # attempt 1: only aapt2, with the 16 KB flag
-          python3 build.py --toolchain ndk --arch "$ARCH" --link static --protoc host-tools/protoc --target aapt2 --output-dir dist -- "$EXTRA"
-          BIN=$(find_bin)
-          # attempt 2: all targets, with the 16 KB flag
+          # Only aapt2 is needed. If CMake cannot configure unrelated parts (adb, selinux ...),
+          # comment those include() lines out and try again.
+          for round in 1 2 3 4 5 6 7 8; do
+            echo "=== build round $round ==="
+            python3 build.py --toolchain ndk --arch "$ARCH" --link static --protoc host-tools/protoc --target aapt2 --output-dir dist -- "$EXTRA" 2>&1 | tee "$LOG"
+            BIN=$(find_bin)
+            [ -n "$BIN" ] && break
+            N=$(python3 "$RUNNER_TEMP/prune.py" "$LOG" 2>>"$RUNNER_TEMP/pruned.txt" | tail -n 1)
+            echo "pruned ${N:-0} failing CMake include(s) in this round"
+            tail -n 20 "$RUNNER_TEMP/pruned.txt"
+            [ "${N:-0}" = "0" ] && break
+          done
+          # last attempts: without the extra linker flag, then the packaged zip
           if [ -z "$BIN" ]; then
-            echo "::warning::attempt 1 gave no aapt2, building all targets"
-            python3 build.py --toolchain ndk --arch "$ARCH" --link static --protoc host-tools/protoc --output-dir dist -- "$EXTRA"
+            echo "::warning::no aapt2 yet, trying without the extra linker flag"
+            python3 build.py --toolchain ndk --arch "$ARCH" --link static --protoc host-tools/protoc --target aapt2 --output-dir dist 2>&1 | tee -a "$LOG"
             BIN=$(find_bin)
           fi
-          # attempt 3: all targets, NDK defaults only
-          if [ -z "$BIN" ]; then
-            echo "::warning::attempt 2 gave no aapt2, building without the extra flag"
-            python3 build.py --toolchain ndk --arch "$ARCH" --link static --protoc host-tools/protoc --output-dir dist
-            BIN=$(find_bin)
-          fi
-          # last resort: the packaged zip
           if [ -z "$BIN" ] && ls dist/*.zip >/dev/null 2>&1; then
             mkdir -p unz && unzip -q -o dist/*.zip -d unz
             BIN=$(find unz -type f -name aapt2 | head -n 1)
@@ -274,24 +339,18 @@ jobs:
         run: |
           set +e
           echo "==== wanted tag: $AOSP_TAG ===="
-          cat patches/misc/platform_tools_version.h | head -5
-          echo "==== repositories NOT on the wanted tag ===="
-          for d in src/*; do
-            [ -d "$d/.git" ] || continue
-            r=$(git -C "$d" describe --tags --always 2>/dev/null)
-            [ "$r" != "$AOSP_TAG" ] && echo "$d: $r"
+          echo "==== refs of the main repositories ===="
+          for d in core adb art selinux base libbase soong; do
+            [ -d "src/$d/.git" ] && echo "src/$d: $(git -C "src/$d" describe --tags --always 2>/dev/null)"
           done
-          echo "==== source paths the failing CMake files expect ===="
-          for f in lib/libcutils.cmake platform-tools/adb.cmake platform-tools/fastboot.cmake; do
-            echo "== $f"
-            grep -oE '\$\{SRC\}/[A-Za-z0-9_./-]+' "$f" | sort -u | head -12 | while read -r p; do
-              q=$(echo "$p" | sed 's|\${SRC}|src|')
-              if [ -e "$q" ]; then echo "exists   $q"; else echo "MISSING  $q"; fi
-            done
-          done
-          echo "==== src folders ===="
-          ls src | tr '\n' ' '
-          echo
+          echo "==== CMake includes pruned to get past configure ===="
+          sort -u "$RUNNER_TEMP/pruned.txt" 2>/dev/null | head -40
+          echo "==== remaining CMake errors ===="
+          grep -E "CMake Error|No SOURCES given|Cannot find source file|Target .* not found" -A3 "$RUNNER_TEMP/build.log" 2>/dev/null | grep -vE '^--$' | head -60
+          echo "==== compiler / linker errors ===="
+          grep -E " error:|undefined reference|FAILED:|ld: error|ninja: build stopped" "$RUNNER_TEMP/build.log" 2>/dev/null | head -30
+          echo "==== last 15 lines of the build ===="
+          tail -n 15 "$RUNNER_TEMP/build.log" 2>/dev/null
 
   bundle:
     needs: build
