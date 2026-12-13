@@ -1,4 +1,4 @@
-# v8 - installs the Rust Android targets. Build aapt2 with 16 KB page alignment.
+# v9 - adds a Diagnose step that runs only when the build fails. Build aapt2 with 16 KB page alignment.
 # Source: lzhiyong/android-sdk-tools (Apache-2.0). Run from the Actions tab: "Run workflow".
 # Output artifact "native_libs-16kb": native_libs/arm64-v8a/libaapt2.so and native_libs/x86_64/libaapt2.so
 name: Build aapt2 16KB
@@ -256,6 +256,30 @@ jobs:
           name: part-${{ matrix.abi }}
           path: out/native_libs/${{ matrix.abi }}/libaapt2.so
           if-no-files-found: error
+
+      - name: Diagnose (only on failure)
+        if: failure()
+        run: |
+          set +e
+          echo "==== wanted tag: $AOSP_TAG ===="
+          cat patches/misc/platform_tools_version.h | head -5
+          echo "==== repositories NOT on the wanted tag ===="
+          for d in src/*; do
+            [ -d "$d/.git" ] || continue
+            r=$(git -C "$d" describe --tags --always 2>/dev/null)
+            [ "$r" != "$AOSP_TAG" ] && echo "$d: $r"
+          done
+          echo "==== source paths the failing CMake files expect ===="
+          for f in lib/libcutils.cmake platform-tools/adb.cmake platform-tools/fastboot.cmake; do
+            echo "== $f"
+            grep -oE '\$\{SRC\}/[A-Za-z0-9_./-]+' "$f" | sort -u | head -12 | while read -r p; do
+              q=$(echo "$p" | sed 's|\${SRC}|src|')
+              if [ -e "$q" ]; then echo "exists   $q"; else echo "MISSING  $q"; fi
+            done
+          done
+          echo "==== src folders ===="
+          ls src | tr '\n' ' '
+          echo
 
   bundle:
     needs: build
