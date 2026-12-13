@@ -1,4 +1,4 @@
-# v7 - the Termux patch script may fail without stopping the build (its output is logged). Build aapt2 with 16 KB page alignment.
+# v8 - installs the Rust Android targets. Build aapt2 with 16 KB page alignment.
 # Source: lzhiyong/android-sdk-tools (Apache-2.0). Run from the Actions tab: "Run workflow".
 # Output artifact "native_libs-16kb": native_libs/arm64-v8a/libaapt2.so and native_libs/x86_64/libaapt2.so
 name: Build aapt2 16KB
@@ -67,6 +67,21 @@ jobs:
             echo "::warning::NDK download failed, using the NDK that comes with the runner"
             echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
           fi
+
+      - name: Setup Rust (Android targets)
+        run: |
+          set -euxo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android x86_64-linux-android
+          rustc --version
+          cargo --version
+          ls "$(rustc --print sysroot)/lib/rustlib"
 
       - name: Fetch AOSP sources
         run: |
